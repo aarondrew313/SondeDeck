@@ -719,7 +719,7 @@ void formatFrequency(
     size_t length,
     uint32_t frequencyHz
 ) {
-    snprintf(buffer, length, "%.3f MHz", frequencyHz / 1000000.0);
+    snprintf(buffer, length, "%.3fMHz", frequencyHz / 1000000.0);
 }
 
 void labelValue(
@@ -733,30 +733,58 @@ void labelValue(
 }
 
 void drawNoSondeYet(const NavigationInfo& navigation, const AppStatus& status) {
-    char buffer[64];
+    char buffer[80];
     char frequency[24];
 
-    lineText(52, "Waiting for RS41 frames", TFT_WHITE, 2);
+    lineText(48, "Waiting for RS41 frames", TFT_WHITE, 2);
 
     formatFrequency(frequency, sizeof(frequency), status.frequency.currentFrequencyHz);
 
     snprintf(
         buffer,
         sizeof(buffer),
-        "%s  %s",
+        "%s  %s  %s",
         frequency,
+        status.frequency.sourceMode,
         status.frequency.mode
     );
-    lineText(88, buffer, status.frequency.scanEnabled ? amber() : grey(), 1);
+    lineText(80, buffer, status.frequency.scanEnabled ? amber() : grey(), 1);
 
     snprintf(
         buffer,
         sizeof(buffer),
-        "Preset %u/%u",
-        static_cast<unsigned>(status.frequency.presetIndex + 1),
-        static_cast<unsigned>(status.frequency.presetCount)
+        "%s  %s %s",
+        status.frequency.currentCountry,
+        status.frequency.currentSiteName,
+        status.frequency.currentSiteCode
     );
-    lineText(108, buffer, grey(), 1);
+    fieldText(
+        10,
+        100,
+        300,
+        13,
+        buffer,
+        green(),
+        1
+    );
+
+    if (status.frequency.presetMode) {
+        snprintf(
+            buffer,
+            sizeof(buffer),
+            "Preset %u/%u  G country on Settings",
+            static_cast<unsigned>(status.frequency.presetIndex + 1),
+            static_cast<unsigned>(status.frequency.presetCount)
+        );
+    } else {
+        snprintf(
+            buffer,
+            sizeof(buffer),
+            "Set freq  Z/X %.1f MHz step",
+            status.frequency.scanStepHz / 1000000.0
+        );
+    }
+    lineText(120, buffer, grey(), 1);
 
     snprintf(
         buffer,
@@ -765,12 +793,12 @@ void drawNoSondeYet(const NavigationInfo& navigation, const AppStatus& status) {
         navigation.localFixValid ? "OK" : "WAIT",
         navigation.localSatellites
     );
-    lineText(136, buffer, navigation.localFixValid ? green() : amber(), 1);
+    lineText(146, buffer, navigation.localFixValid ? green() : amber(), 1);
 
     if (status.frequency.scanEnabled) {
-        lineText(164, "Scanning: S stops, Z/X steps", amber(), 1);
+        lineText(174, "Scanning: S stops, Z/X steps", amber(), 1);
     } else {
-        lineText(164, "F Frequency page, S scan", grey(), 1);
+        lineText(174, "F Frequency, S scan, V source", grey(), 1);
     }
 }
 
@@ -781,6 +809,7 @@ void drawOverview(
     const AppStatus& status
 ) {
     char buffer[80];
+    char frequency[24];
 
     if (telemetry == nullptr) {
         drawNoSondeYet(navigation, status);
@@ -873,6 +902,19 @@ void drawOverview(
     } else {
         lineText(184, "NAV WAIT: sonde GPS", amber(), 1);
     }
+
+    formatFrequency(frequency, sizeof(frequency), status.frequency.currentFrequencyHz);
+
+    snprintf(
+        buffer,
+        sizeof(buffer),
+        "%s %s %s %s",
+        frequency,
+        status.frequency.currentCountry,
+        status.frequency.currentSiteName,
+        status.frequency.currentSiteCode
+    );
+    fieldText(10, 198, 300, 13, buffer, grey(), 1);
 }
 
 void drawSondePage(
@@ -1188,7 +1230,7 @@ void drawLoggingPage(const AppStatus& status) {
 void drawPowerPage(const AppStatus& status) {
     char buffer[96];
 
-    fieldText(10, 36, 300, 18, "Display", green(), 2);
+    fieldText(10, 34, 300, 18, "Display", green(), 2);
 
     snprintf(
         buffer,
@@ -1196,7 +1238,7 @@ void drawPowerPage(const AppStatus& status) {
         "Brightness: %-3u%%  B cycle",
         status.screenBrightnessPercent
     );
-    fieldText(10, 66, 300, 13, buffer, TFT_WHITE, 1);
+    fieldText(10, 60, 300, 13, buffer, TFT_WHITE, 1);
 
     snprintf(
         buffer,
@@ -1204,18 +1246,9 @@ void drawPowerPage(const AppStatus& status) {
         "Auto dim:   %s  P toggle",
         status.dimmingEnabled ? "ON " : "OFF"
     );
-    fieldText(10, 86, 300, 13, buffer, TFT_WHITE, 1);
+    fieldText(10, 78, 300, 13, buffer, TFT_WHITE, 1);
 
-    snprintf(
-        buffer,
-        sizeof(buffer),
-        "Dim timer:  %lus  next %lus",
-        static_cast<unsigned long>(status.dimTimeoutSeconds),
-        static_cast<unsigned long>(status.secondsUntilDim)
-    );
-    fieldText(10, 106, 300, 13, buffer, grey(), 1);
-
-    fieldText(10, 130, 300, 18, "Input", green(), 2);
+    fieldText(10, 102, 300, 18, "Input", green(), 2);
 
     snprintf(
         buffer,
@@ -1223,7 +1256,7 @@ void drawPowerPage(const AppStatus& status) {
         "Keys:       %-3u%%  K cycle",
         status.keyboardBrightness
     );
-    fieldText(10, 160, 300, 13, buffer, TFT_WHITE, 1);
+    fieldText(10, 128, 300, 13, buffer, TFT_WHITE, 1);
 
     snprintf(
         buffer,
@@ -1233,7 +1266,7 @@ void drawPowerPage(const AppStatus& status) {
     );
     fieldText(
         10,
-        178,
+        146,
         300,
         13,
         buffer,
@@ -1241,23 +1274,30 @@ void drawPowerPage(const AppStatus& status) {
         1
     );
 
+    fieldText(10, 166, 300, 18, "Radio", green(), 2);
+
     snprintf(
         buffer,
         sizeof(buffer),
-        "Web UI:    %s  M start",
-        status.webModeEnabled ? "ON " : "OFF"
+        "Country:   %-3s  G cycle",
+        status.frequency.currentCountry
     );
-    fieldText(10, 196, 300, 13, buffer, status.webModeEnabled ? green() : TFT_WHITE, 1);
+    fieldText(10, 190, 300, 13, buffer, TFT_WHITE, 1);
 
-    // Battery state is already visible in the top bar.
-    // Do not clear below y=200 because the footer divider starts at y=215.
+    snprintf(
+        buffer,
+        sizeof(buffer),
+        "Freq mode: %-8s  V toggle",
+        status.frequency.sourceMode
+    );
+    fieldText(10, 204, 300, 10, buffer, grey(), 1);
 }
 
 void drawFrequencyPage(const AppStatus& status) {
     char buffer[96];
     char frequency[24];
 
-    lineText(36, "RS41 Frequency", green(), 2);
+    lineText(34, "RS41 Frequency", green(), 2);
 
     formatFrequency(
         frequency,
@@ -1265,13 +1305,25 @@ void drawFrequencyPage(const AppStatus& status) {
         status.frequency.currentFrequencyHz
     );
 
+    lineText(60, frequency, TFT_WHITE, 2);
+
     snprintf(
         buffer,
         sizeof(buffer),
-        "Current: %s",
-        frequency
+        "%s  %s",
+        status.frequency.currentCountry,
+        status.frequency.sourceMode
     );
-    lineText(68, buffer, TFT_WHITE, 2);
+    fieldText(10, 84, 300, 13, buffer, grey(), 1);
+
+    snprintf(
+        buffer,
+        sizeof(buffer),
+        "%s %s",
+        status.frequency.currentSiteName,
+        status.frequency.currentSiteCode
+    );
+    fieldText(10, 102, 300, 13, buffer, green(), 1);
 
     const char* modeText =
         frequencyLockedOrValid(status)
@@ -1281,12 +1333,13 @@ void drawFrequencyPage(const AppStatus& status) {
     snprintf(
         buffer,
         sizeof(buffer),
-        "Mode:    %-10s",
-        modeText
+        "State:  %-9s  Scan %s",
+        modeText,
+        status.frequency.scanEnabled ? "ON" : "OFF"
     );
     fieldText(
         10,
-        100,
+        124,
         300,
         13,
         buffer,
@@ -1296,43 +1349,48 @@ void drawFrequencyPage(const AppStatus& status) {
         1
     );
 
-    snprintf(
-        buffer,
-        sizeof(buffer),
-        "Preset:  %u/%u",
-        static_cast<unsigned>(status.frequency.presetIndex + 1),
-        static_cast<unsigned>(status.frequency.presetCount)
-    );
-    lineText(120, buffer, TFT_WHITE, 1);
-
-    snprintf(
-        buffer,
-        sizeof(buffer),
-        "Dwell:   %.1fs",
-        status.frequency.scanDwellMs / 1000.0
-    );
-    lineText(140, buffer, TFT_WHITE, 1);
+    if (status.frequency.presetMode) {
+        snprintf(
+            buffer,
+            sizeof(buffer),
+            "Preset: %u/%u for %s",
+            static_cast<unsigned>(status.frequency.presetIndex + 1),
+            static_cast<unsigned>(status.frequency.presetCount),
+            status.frequency.currentCountry
+        );
+    } else {
+        snprintf(
+            buffer,
+            sizeof(buffer),
+            "Manual: %.1f-%.1fMHz step %.1f",
+            400.0,
+            406.0,
+            status.frequency.scanStepHz / 1000000.0
+        );
+    }
+    lineText(144, buffer, TFT_WHITE, 1);
 
     if (frequencyLockedOrValid(status)) {
         snprintf(
             buffer,
             sizeof(buffer),
-            "Locked:  %s",
+            "Locked: %s",
             status.frequency.lockedSerial[0]
                 ? status.frequency.lockedSerial
                 : (sondeFrameAvailable(status) ? "RS41 frame" : "RS41")
         );
-        lineText(160, buffer, green(), 1);
+        lineText(162, buffer, green(), 1);
     } else if (status.frequency.scanEnabled) {
         snprintf(
             buffer,
             sizeof(buffer),
-            "On freq: %.1fs",
-            status.frequency.msOnFrequency / 1000.0
+            "On freq: %.1fs  dwell %.1fs",
+            status.frequency.msOnFrequency / 1000.0,
+            status.frequency.scanDwellMs / 1000.0
         );
-        lineText(160, buffer, amber(), 1);
+        lineText(162, buffer, amber(), 1);
     } else {
-        blankLine(160);
+        blankLine(162);
     }
 
     if (status.frequency.bestFrequencyHz != 0 &&
@@ -1343,16 +1401,17 @@ void drawFrequencyPage(const AppStatus& status) {
         snprintf(
             buffer,
             sizeof(buffer),
-            "Best: %s  %d dBm",
+            "Best: %s %s %d dBm",
             best,
+            status.frequency.bestPresetLabel,
             status.frequency.bestRssiDbm
         );
-        lineText(182, buffer, grey(), 1);
+        fieldText(10, 180, 300, 13, buffer, grey(), 1);
     } else {
-        blankLine(182);
+        blankLine(180);
     }
 
-    lineText(194, "Z/X freq  S scan", grey(), 1);
+    fieldText(10, 192, 300, 13, "Z/X freq  S scan  V source", grey(), 1);
 }
 
 void drawOnlinePage(const AppStatus& status) {
@@ -1416,7 +1475,7 @@ void drawOnlinePage(const AppStatus& status) {
         fieldText(10, 164, 300, 13, buffer, TFT_WHITE, 1);
 
         lineText(184, "Enter/Ball save  Backspace del", grey(), 1);
-        lineText(202, "Space ABC/123/SYM  Q/P=0", grey(), 1);
+        fieldText(10, 198, 300, 13, "Space ABC/123/SYM  Q/P=0", grey(), 1);
         return;
     }
 
@@ -1641,10 +1700,10 @@ void drawHelpPage() {
     lineText(96, "F Frequency   O Online", TFT_WHITE, 1);
 
     lineText(120, "U/I Page      Z/X Frequency", TFT_WHITE, 1);
-    lineText(138, "S Scan on/off L Log", TFT_WHITE, 1);
+    lineText(138, "S Scan on/off L Log  V source", TFT_WHITE, 1);
     lineText(156, "B Screen      K Keyboard", TFT_WHITE, 1);
     lineText(174, "P Auto dim    A Reset", TFT_WHITE, 1);
-    lineText(192, "N/C Wi-Fi    Space layer", TFT_WHITE, 1);
+    lineText(192, "N/C Wi-Fi    G country", TFT_WHITE, 1);
 }
 
 void drawHelpStatusPage() {
@@ -1807,8 +1866,6 @@ void SondeDisplay::resetScreen() {
     tft.resetViewport();
     tft.setAddrWindow(0, 0, SCREEN_W, SCREEN_H);
     tft.fillScreen(TFT_BLACK);
-    delay(20);
-    tft.fillRect(0, 0, SCREEN_W, SCREEN_H, TFT_BLACK);
     setText(1);
 }
 

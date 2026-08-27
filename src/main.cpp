@@ -93,6 +93,8 @@ void markUserActivity();
 void forceDisplayRefresh();
 void tuneReceiverTo(uint32_t frequencyHz);
 void updateFrequencyScan();
+void applyFrequencyChange(uint32_t frequencyHz);
+void applyWebCommand();
 void openHome();
 void moveHomeSelection(int8_t delta);
 void selectHomeTile(uint8_t index);
@@ -193,15 +195,29 @@ void tuneReceiverTo(uint32_t frequencyHz) {
     if (receiver.setFrequencyHz(frequencyHz)) {
         frequencyManager.noteTuned(millis());
 
+        const FrequencyStatus status = frequencyManager.status(millis());
         Serial.printf(
-            "Frequency selected: %.3f MHz\n",
-            frequencyHz / 1000000.0
+            "Frequency selected: %.3f MHz  %s %s %s\n",
+            frequencyHz / 1000000.0,
+            status.currentCountry,
+            status.currentSiteName,
+            status.currentSiteCode
         );
     } else {
         Serial.printf(
             "Frequency change failed: %.3f MHz\n",
             frequencyHz / 1000000.0
         );
+    }
+}
+
+void applyFrequencyChange(uint32_t frequencyHz) {
+    tuneReceiverTo(frequencyHz);
+
+    if (!webModeEnabled) {
+        // Do not hard-reset the whole TFT for every frequency/country/preset
+        // step. The Frequency, Settings and Overview fields update in place.
+        forceDisplayRefresh();
     }
 }
 
@@ -716,7 +732,96 @@ void updateWebMode() {
 
     refreshWebDashboardSnapshot(false);
     webDashboard.handleClient();
+    applyWebCommand();
     processWebModeInput();
+}
+
+void applyWebCommand() {
+    WebCommand command;
+    bool handledCommand = false;
+
+    while (webDashboard.consumeCommand(command)) {
+        handledCommand = true;
+
+        switch (command.type) {
+            case WebCommandType::None:
+                break;
+
+            case WebCommandType::ToggleLogging:
+                sdLogger.toggleEnabled();
+                break;
+
+            case WebCommandType::ToggleScan:
+                frequencyManager.toggleScan();
+                tuneReceiverTo(frequencyManager.currentFrequencyHz());
+                break;
+
+            case WebCommandType::PreviousFrequency:
+                tuneReceiverTo(frequencyManager.selectPreviousPreset());
+                break;
+
+            case WebCommandType::NextFrequency:
+                tuneReceiverTo(frequencyManager.selectNextPreset());
+                break;
+
+            case WebCommandType::ToggleFrequencySource:
+                frequencyManager.toggleSourceMode();
+                tuneReceiverTo(frequencyManager.currentFrequencyHz());
+                break;
+
+            case WebCommandType::SetFrequencyPresetMode:
+                frequencyManager.setPresetMode(true);
+                tuneReceiverTo(frequencyManager.currentFrequencyHz());
+                break;
+
+            case WebCommandType::SetFrequencyManualMode:
+                frequencyManager.setPresetMode(false);
+                tuneReceiverTo(frequencyManager.currentFrequencyHz());
+                break;
+
+            case WebCommandType::SetCountry:
+                if (frequencyManager.setCountry(command.text)) {
+                    tuneReceiverTo(frequencyManager.currentFrequencyHz());
+                }
+                break;
+
+            case WebCommandType::SetManualFrequencyHz:
+                frequencyManager.setManualFrequencyHz(command.value);
+                tuneReceiverTo(frequencyManager.currentFrequencyHz());
+                break;
+
+            case WebCommandType::CycleScreenBrightness:
+                powerSettings.cycleScreenBrightness();
+                applyPowerOutputs();
+                break;
+
+            case WebCommandType::CycleKeyboardBrightness:
+                powerSettings.cycleKeyboardBrightness();
+                applyPowerOutputs();
+                break;
+
+            case WebCommandType::ToggleDimming:
+                powerSettings.toggleDimmingEnabled();
+                applyPowerOutputs();
+                break;
+
+            case WebCommandType::ToggleTouch:
+                touchEnabled = !touchEnabled;
+                break;
+
+            case WebCommandType::ResetCounters:
+                resetCounters();
+                break;
+
+            case WebCommandType::SetWifi:
+                sondeWifi.setCredentials(command.text, command.text2);
+                break;
+        }
+    }
+
+    if (handledCommand) {
+        refreshWebDashboardSnapshot(true);
+    }
 }
 
 void handleKey(char key) {
@@ -813,6 +918,23 @@ void handleKey(char key) {
             }
             break;
 
+        case 'G':
+            if (activePage == DisplayPage::Power && !helpOpen()) {
+                frequencyManager.selectNextCountry();
+                applyFrequencyChange(frequencyManager.currentFrequencyHz());
+                return;
+            }
+            break;
+
+        case 'V':
+            if ((activePage == DisplayPage::Frequency || activePage == DisplayPage::Power) &&
+                !helpOpen()) {
+                frequencyManager.toggleSourceMode();
+                applyFrequencyChange(frequencyManager.currentFrequencyHz());
+                return;
+            }
+            break;
+
         // Actions.
         case 'B': {
             const uint32_t now = millis();
@@ -854,16 +976,16 @@ void handleKey(char key) {
 
         case 'S':
             frequencyManager.toggleScan();
-            tuneReceiverTo(frequencyManager.currentFrequencyHz());
-            break;
+            applyFrequencyChange(frequencyManager.currentFrequencyHz());
+            return;
 
         case 'Z':
-            tuneReceiverTo(frequencyManager.selectPreviousPreset());
-            break;
+            applyFrequencyChange(frequencyManager.selectPreviousPreset());
+            return;
 
         case 'X':
-            tuneReceiverTo(frequencyManager.selectNextPreset());
-            break;
+            applyFrequencyChange(frequencyManager.selectNextPreset());
+            return;
 
         // Simple page left/right on nearby top-row keys.
         case 'I':
@@ -1368,12 +1490,12 @@ void setup() {
 
     Serial.println();
     Serial.println("========================================");
-    Serial.printf(" %s %s - Web UI build\n", VersionInfo::APP_NAME, VersionInfo::VERSION);
+    Serial.printf(" %s %s - Country presets/Web controls build\n", VersionInfo::APP_NAME, VersionInfo::VERSION);
     Serial.println("========================================");
     Serial.println("Press SPACE on the T-Deck keyboard to start.");
     Serial.println("After startup, Home appears. SPACE cycles Help -> Icons -> About -> close.");
     Serial.println("Pages: Q/W/E/R/T/Y/F/O or touch Home tiles. Y opens Settings. H returns Home.");
-    Serial.println("Touch: Home tiles, Web/Home/Info bar. N/C edit Wi-Fi. M starts read-only Web Mode.");
+    Serial.println("Touch: Home tiles, Web/Home/Info bar. N/C Wi-Fi, G country, V source.");
     Serial.println();
 
     waitForSplashContinue();
@@ -1438,6 +1560,7 @@ void setup() {
 
 void loop() {
     sondeWifi.update();
+    frequencyManager.update();
     localGps.update();
 
     if (webModeEnabled) {
