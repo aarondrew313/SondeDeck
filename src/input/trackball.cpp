@@ -1,34 +1,29 @@
 #include "trackball.h"
 
-#include "../board_pins.h"
+#include "../config/board_pins.h"
 
 namespace {
 constexpr uint32_t PRESS_DEBOUNCE_MS = 300;
 }
 
-bool TrackballInput::begin() {
-    // Keep only the centre press. The ball movement pins are intentionally not
-    // used because their direction/pulse behaviour is too noisy for reliable UI
-    // navigation on this build.
+void Trackball::begin() {
     pinMode(BoardPins::TRACKBALL_PRESS, INPUT_PULLUP);
-    return true;
 }
 
-TrackballEvent TrackballInput::poll() {
+bool Trackball::pressed() {
     const uint32_t now = millis();
-    const bool pressed = digitalRead(BoardPins::TRACKBALL_PRESS) == LOW;
+    const bool down = digitalRead(BoardPins::TRACKBALL_PRESS) == LOW;
 
-    if (pressed &&
-        !lastPressState_ &&
-        now - lastPressMs_ >= PRESS_DEBOUNCE_MS) {
-        lastPressState_ = true;
+    if (!down) {
+        wasDown_ = false;
+        return false;
+    }
+
+    if (!wasDown_ && now - lastPressMs_ >= PRESS_DEBOUNCE_MS) {
+        wasDown_ = true;
         lastPressMs_ = now;
-        return TrackballEvent::Press;
+        return true;
     }
 
-    if (!pressed) {
-        lastPressState_ = false;
-    }
-
-    return TrackballEvent::None;
+    return false;
 }

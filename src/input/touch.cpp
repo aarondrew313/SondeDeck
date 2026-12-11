@@ -1,57 +1,49 @@
 #include "touch.h"
 
 #include <Wire.h>
-#include <TouchDrvGT911.hpp>
+#include <TouchDrv.hpp>
 
-#include "../board_pins.h"
+#include "../config/board_pins.h"
 
 namespace {
-constexpr int16_t SCREEN_W = 320;
-constexpr int16_t SCREEN_H = 240;
-constexpr int8_t TOUCH_RST_PIN = -1;
-constexpr uint8_t TOUCH_INT_PIN = 16;
+constexpr uint8_t GT911_ADDRESSES[] = {0x5D, 0x14};
+
+// A press counts as a tap if it is short and barely moves.
 constexpr uint32_t TAP_MAX_MS = 650;
 constexpr int16_t TAP_MAX_MOVE = 20;
+constexpr int16_t MOVE_THRESHOLD = 2;
 
 TouchDrvGT911 touch;
-
-const uint8_t touchAddresses[] = {
-    0x5D,
-    0x14
-};
 }
 
 bool TouchInput::begin() {
     Serial.println("TOUCH: starting GT911 input");
 
-    pinMode(TOUCH_INT_PIN, INPUT);
-
-    // Keyboard and touch share the T-Deck I2C bus.
+    pinMode(BoardPins::TOUCH_INT, INPUT);
     Wire.begin(BoardPins::I2C_SDA, BoardPins::I2C_SCL);
     Wire.setClock(400000);
 
-    touch.setPins(TOUCH_RST_PIN, TOUCH_INT_PIN);
+    touch.setPins(-1, BoardPins::TOUCH_INT);
 
-    for (uint8_t i = 0; i < sizeof(touchAddresses); ++i) {
-        const uint8_t address = touchAddresses[i];
-
-        if (touch.begin(Wire, address)) {
-            available_ = true;
-
-            touch.setMaxCoordinates(SCREEN_W, SCREEN_H);
-            touch.setSwapXY(true);
-            touch.setMirrorXY(false, true);
-
-            Serial.printf(
-                "TOUCH: GT911 ready at 0x%02X int=%u size=%dx%d\n",
-                address,
-                TOUCH_INT_PIN,
-                SCREEN_W,
-                SCREEN_H
-            );
-
-            return true;
+    for (const uint8_t address : GT911_ADDRESSES) {
+        if (!touch.begin(Wire, address)) {
+            continue;
         }
+
+        // The panel is mounted portrait; rotate into the UI's landscape frame.
+        touch.setMaxCoordinates(Screen::WIDTH, Screen::HEIGHT);
+        touch.setSwapXY(true);
+        touch.setMirrorXY(false, true);
+        available_ = true;
+
+        Serial.printf(
+            "TOUCH: GT911 ready at 0x%02X int=%u size=%dx%d\n",
+            address,
+            BoardPins::TOUCH_INT,
+            Screen::WIDTH,
+            Screen::HEIGHT
+        );
+        return true;
     }
 
     available_ = false;
@@ -66,65 +58,48 @@ TouchEvent TouchInput::poll() {
         return event;
     }
 
-    const bool pressed = touch.isPressed();
     const uint32_t now = millis();
 
-    if (!pressed) {
-        if (lastPressed_) {
-            const uint32_t heldMs =
-                now >= pressedAtMs_ ? now - pressedAtMs_ : 0;
+    if (!touch.isPressed()) {
+        if (pressed_) {
+            const uint32_t heldMs = now >= pressMs_ ? now - pressMs_ : 0;
+            const bool stayedPut = abs(lastX_ - pressX_) <= TAP_MAX_MOVE &&
+                                   abs(lastY_ - pressY_) <= TAP_MAX_MOVE;
 
-            const bool tapMovement =
-                abs(lastX_ - pressedX_) <= TAP_MAX_MOVE &&
-                abs(lastY_ - pressedY_) <= TAP_MAX_MOVE;
-
-            event.type =
-                heldMs <= TAP_MAX_MS && tapMovement
-                    ? TouchEventType::Tap
-                    : TouchEventType::Up;
+            event.type = heldMs <= TAP_MAX_MS && stayedPut ? TouchEventType::Tap
+                                                           : TouchEventType::Up;
             event.x = lastX_;
             event.y = lastY_;
-            event.points = 0;
         }
 
-        lastPressed_ = false;
+        pressed_ = false;
         return event;
     }
 
-    int16_t x[5] = {};
-    int16_t y[5] = {};
-    const uint8_t touched = touch.getPoint(x, y, touch.getSupportTouchPoint());
-
-    if (touched == 0) {
+    const TouchPoints& points = touch.getTouchPoints();
+    if (points.getPointCount() == 0) {
         return event;
     }
 
-    event.x = x[0];
-    event.y = y[0];
-    event.points = touched;
+    event.x = points.getPoint(0).x;
+    event.y = points.getPoint(0).y;
 
-    if (!lastPressed_) {
-        lastPressed_ = true;
-        pressedAtMs_ = now;
-        pressedX_ = event.x;
-        pressedY_ = event.y;
-        lastX_ = event.x;
-        lastY_ = event.y;
-
+    if (!pressed_) {
+        pressed_ = true;
+        pressMs_ = now;
+        pressX_ = lastX_ = event.x;
+        pressY_ = lastY_ = event.y;
         event.type = TouchEventType::Down;
         return event;
     }
 
-    const bool moved =
-        abs(event.x - lastX_) > 2 ||
-        abs(event.y - lastY_) > 2;
-
+    const bool moved = abs(event.x - lastX_) > MOVE_THRESHOLD ||
+                       abs(event.y - lastY_) > MOVE_THRESHOLD;
     lastX_ = event.x;
     lastY_ = event.y;
 
     if (moved) {
         event.type = TouchEventType::Move;
-        return event;
     }
 
     return event;

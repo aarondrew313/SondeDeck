@@ -2,23 +2,10 @@
 
 #include <math.h>
 
-#include "../board_pins.h"
+#include "../config/board_pins.h"
 
-bool LocalGps::begin(uint32_t baud) {
-    // Arduino HardwareSerial order is:
-    // begin(baud, config, rxPin, txPin)
-    //
-    // On this T-Deck Plus, GPS works with:
-    // RX = GPIO44
-    // TX = GPIO43
-    //
-    // BoardPins::GPS_RX is GPIO44 and BoardPins::GPS_TX is GPIO43.
-    serial_.begin(
-        baud,
-        SERIAL_8N1,
-        BoardPins::GPS_RX,
-        BoardPins::GPS_TX
-    );
+void LocalGps::begin(uint32_t baud) {
+    serial_.begin(baud, SERIAL_8N1, BoardPins::GPS_RX, BoardPins::GPS_TX);
 
     Serial.printf(
         "GPS UART started: baud=%lu rx=%d tx=%d\n",
@@ -26,8 +13,6 @@ bool LocalGps::begin(uint32_t baud) {
         BoardPins::GPS_RX,
         BoardPins::GPS_TX
     );
-
-    return true;
 }
 
 void LocalGps::update() {
@@ -37,8 +22,7 @@ void LocalGps::update() {
 }
 
 bool LocalGps::fixValid(uint32_t maxAgeMs) {
-    return gps_.location.isValid() &&
-           gps_.location.age() <= maxAgeMs;
+    return gps_.location.isValid() && gps_.location.age() <= maxAgeMs;
 }
 
 double LocalGps::latitude() {
@@ -58,9 +42,8 @@ uint8_t LocalGps::satellites() {
         return 0;
     }
 
-    const uint32_t value = gps_.satellites.value();
-
-    return value > 255 ? 255 : static_cast<uint8_t>(value);
+    const uint32_t count = gps_.satellites.value();
+    return count > 255 ? 255 : static_cast<uint8_t>(count);
 }
 
 double LocalGps::hdop() {
@@ -75,10 +58,10 @@ uint32_t LocalGps::charsProcessed() {
     return gps_.charsProcessed();
 }
 
-uint32_t LocalGps::failedChecksumCount() {
-    return gps_.failedChecksum();
-}
-
 uint32_t LocalGps::passedChecksumCount() {
     return gps_.passedChecksum();
+}
+
+uint32_t LocalGps::failedChecksumCount() {
+    return gps_.failedChecksum();
 }

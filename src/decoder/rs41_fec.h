@@ -4,14 +4,8 @@
 
 struct Rs41FecResult {
     bool success = false;
-    uint8_t correctedCodeword1 = 0;
-    uint8_t correctedCodeword2 = 0;
-
-    uint8_t totalCorrected() const {
-        return static_cast<uint8_t>(
-            correctedCodeword1 + correctedCodeword2
-        );
-    }
+    uint8_t correctedBytes = 0;
 };
 
+// Reed-Solomon corrects a de-whitened 320-byte frame in place.
 Rs41FecResult rs41CorrectFrame(uint8_t frame[320]);

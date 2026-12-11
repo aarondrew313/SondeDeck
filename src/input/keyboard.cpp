@@ -2,23 +2,28 @@
 
 #include <Wire.h>
 
-#include "../board_pins.h"
+#include "../config/board_pins.h"
 
-bool TDeckKeyboard::begin() {
+namespace {
+constexpr uint8_t CMD_BACKLIGHT = 0x01;
+constexpr uint8_t CMD_DEFAULT_BACKLIGHT = 0x02;
+
+// Brightest level the keyboard MCU accepts.
+constexpr uint8_t BACKLIGHT_MAX_RAW = 180;
+
+constexpr uint32_t CONTINUE_DEBOUNCE_MS = 250;
+}
+
+void TDeckKeyboard::begin() {
     Wire.begin(BoardPins::I2C_SDA, BoardPins::I2C_SCL);
     Wire.setClock(400000);
 
-    setDefaultBacklight(120);
-    setBacklight(0);
-
-    return true;
+    sendCommand(CMD_DEFAULT_BACKLIGHT, 120);
+    sendCommand(CMD_BACKLIGHT, 0);
 }
 
 char TDeckKeyboard::readKey() {
-    Wire.requestFrom(
-        static_cast<uint8_t>(BoardPins::KEYBOARD_ADDR),
-        static_cast<uint8_t>(1)
-    );
+    Wire.requestFrom(BoardPins::KEYBOARD_ADDR, static_cast<uint8_t>(1));
 
     if (Wire.available() < 1) {
         return 0;
@@ -30,39 +35,31 @@ char TDeckKeyboard::readKey() {
 bool TDeckKeyboard::continuePressed() {
     const char key = readKey();
 
-    if (key == 0) {
-        return false;
-    }
-
-    const bool accepted =
-        key == ' ' ||
-        key == '\r' ||
-        key == '\n';
-
-    if (!accepted) {
+    if (key != ' ' && key != '\r' && key != '\n') {
         return false;
     }
 
     const uint32_t now = millis();
 
-    if (now - lastAcceptedMs_ < 250) {
+    if (now - lastContinueMs_ < CONTINUE_DEBOUNCE_MS) {
         return false;
     }
 
-    lastAcceptedMs_ = now;
+    lastContinueMs_ = now;
     return true;
 }
 
-void TDeckKeyboard::setBacklight(uint8_t brightness) {
-    Wire.beginTransmission(BoardPins::KEYBOARD_ADDR);
-    Wire.write(BoardPins::KEYBOARD_BRIGHTNESS_CMD);
-    Wire.write(brightness);
-    Wire.endTransmission();
+void TDeckKeyboard::setBacklightPercent(uint8_t percent) {
+    if (percent > 100) {
+        percent = 100;
+    }
+
+    sendCommand(CMD_BACKLIGHT, static_cast<uint8_t>((BACKLIGHT_MAX_RAW * percent) / 100U));
 }
 
-void TDeckKeyboard::setDefaultBacklight(uint8_t brightness) {
+void TDeckKeyboard::sendCommand(uint8_t command, uint8_t value) {
     Wire.beginTransmission(BoardPins::KEYBOARD_ADDR);
-    Wire.write(BoardPins::KEYBOARD_DEFAULT_BRIGHTNESS_CMD);
-    Wire.write(brightness);
+    Wire.write(command);
+    Wire.write(value);
     Wire.endTransmission();
 }

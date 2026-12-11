@@ -2,17 +2,15 @@
 
 #include <Arduino.h>
 
-enum class TrackballEvent {
-    None,
-    Press
-};
-
-class TrackballInput {
+// Trackball centre button only.
+class Trackball {
 public:
-    bool begin();
-    TrackballEvent poll();
+    void begin();
+
+    // True once per press, debounced.
+    bool pressed();
 
 private:
     uint32_t lastPressMs_ = 0;
-    bool lastPressState_ = false;
+    bool wasDown_ = false;
 };

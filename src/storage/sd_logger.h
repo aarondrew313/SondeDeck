@@ -2,86 +2,45 @@
 
 #include <Arduino.h>
 
+#include "../models/battery_state.h"
+#include "../models/logger_status.h"
 #include "../models/navigation_info.h"
 #include "../models/sonde_telemetry.h"
-#include "../power/battery_monitor.h"
 
-struct LoggerStatus {
-    bool available = false;
-    bool enabled = false;
-    bool lastWriteOk = false;
-    uint32_t framesLogged = 0;
-
-    char activeSerial[12] = "";
-    char activePath[64] = "";
-    char historyRoot[24] = "";
-    char lastError[80] = "";
-};
-
+// Writes decoded frames to the SD card:
+//   /logs/index.csv              one line each time a new sonde is first seen
+//   /logs/latest.csv             every frame from every sonde
+//   /logs/last_seen.txt          the most recent frame, rewritten each time
+//   /logs/sondes/<serial>/       track.csv and summary.txt per sonde
 class SdLogger {
 public:
     bool begin();
 
-    bool available() const;
-    bool enabled() const;
-
-    void setEnabled(bool enabled);
     bool toggleEnabled();
-
     void resetSessionCounter();
 
-    bool logFrame(
-        const SondeTelemetry& telemetry,
-        bool gpsPositionUsable,
-        const NavigationInfo& navigation,
-        const BatteryState& battery,
-        uint32_t timestampMs
-    );
+    bool logFrame(const SondeState& sonde, const NavigationInfo& navigation,
+                  const BatteryState& battery, uint32_t timestampMs);
 
     LoggerStatus status() const;
 
 private:
+    struct Frame {
+        const char* serial;
+        const SondeState& sonde;
+        const NavigationInfo& navigation;
+        const BatteryState& battery;
+        uint32_t timestampMs;
+    };
+
     bool ensureReady();
-    bool ensureBaseDirectories();
-    bool ensureSondeDirectory(const char* serial, char* sondeDir, size_t sondeDirLength);
-
-    bool writeHeaderIfNeeded(const char* path);
-    bool appendTrackFrame(
-        const char* path,
-        const SondeTelemetry& telemetry,
-        bool gpsPositionUsable,
-        const NavigationInfo& navigation,
-        const BatteryState& battery,
-        uint32_t timestampMs
-    );
-
-    bool writeSummary(
-        const char* path,
-        const SondeTelemetry& telemetry,
-        bool gpsPositionUsable,
-        const NavigationInfo& navigation,
-        const BatteryState& battery,
-        uint32_t timestampMs
-    );
-
-    bool writeLastSeen(
-        const SondeTelemetry& telemetry,
-        bool gpsPositionUsable,
-        const NavigationInfo& navigation,
-        const BatteryState& battery,
-        uint32_t timestampMs
-    );
-
-    bool noteSondeSeen(
-        const char* serial,
-        const char* trackPath,
-        const char* summaryPath,
-        uint32_t timestampMs
-    );
-
-    void normaliseSerial(const char* input, char* output, size_t outputLength);
-    void setError(const char* message);
-    void clearError();
+    bool createBaseDirectories();
+    bool appendTrackRow(const char* path, const Frame& frame);
+    bool writeSummary(const char* path, const Frame& frame);
+    bool writeLastSeen(const Frame& frame);
+    void appendIndexEntry(const char* serial, const char* trackPath, const char* summaryPath,
+                          uint32_t timestampMs);
+    bool fail(const char* message);
 
     bool available_ = false;
     bool enabled_ = false;

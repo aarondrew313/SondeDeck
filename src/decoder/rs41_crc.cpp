@@ -22,9 +22,7 @@ bool rs41CheckBlockCrc(const uint8_t* block, size_t availableLength) {
     }
 
     const size_t dataLength = block[1];
-    const size_t totalLength = dataLength + 4;
-
-    if (totalLength > availableLength) {
+    if (dataLength + 4 > availableLength) {
         return false;
     }
 

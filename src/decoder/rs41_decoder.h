@@ -11,30 +11,21 @@ enum class Rs41DecodeStatus {
     WrongLength,
     BadFrameType,
     FecFailed,
-    StatusMissing,
-    StatusCrcFailed,
-    PositionMissingOrInvalid
+    BadSerial
 };
 
 struct Rs41DecodeResult {
     Rs41DecodeStatus status = Rs41DecodeStatus::WrongLength;
     SondeTelemetry telemetry;
+
+    // True for both Valid and ValidNoGpsFix.
+    bool frameAccepted() const {
+        return status == Rs41DecodeStatus::Valid ||
+               status == Rs41DecodeStatus::ValidNoGpsFix;
+    }
 };
 
-class Rs41Decoder {
-public:
-    Rs41DecodeResult decode(
-        const uint8_t* capturedPayload,
-        size_t capturedLength,
-        int8_t rssiDbm
-    );
+// Turns the 312 bytes captured by the radio into telemetry.
+Rs41DecodeResult decodeRs41Frame(const uint8_t* captured, size_t length, int8_t rssiDbm);
 
-    static const char* statusText(Rs41DecodeStatus status);
-
-private:
-    static uint8_t reverseBits(uint8_t value);
-    static void reconstructAndDewhiten(
-        const uint8_t* capturedPayload,
-        uint8_t frame[320]
-    );
-};
+const char* rs41StatusText(Rs41DecodeStatus status);

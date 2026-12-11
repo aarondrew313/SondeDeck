@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 
+// Local GPS fix plus the range/bearing from it to the sonde.
 struct NavigationInfo {
     bool localFixValid = false;
     bool sondeFixValid = false;
@@ -10,7 +11,6 @@ struct NavigationInfo {
     double localLatitude = NAN;
     double localLongitude = NAN;
     double localAltitudeMetres = NAN;
-
     uint8_t localSatellites = 0;
     double localHdop = NAN;
     uint32_t localFixAgeMs = 0;

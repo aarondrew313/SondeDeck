@@ -2,119 +2,138 @@
 
 #include <string.h>
 
-#include "../config/frequency_config.h"
+#include "../config/frequency_presets.h"
+#include "../util/text.h"
+
+using namespace FrequencyPresets;
 
 namespace {
-constexpr uint32_t SETTINGS_SAVE_DELAY_MS = 1500;
+// NVS writes are slow, so wait for key presses to settle before saving.
+constexpr uint32_t SAVE_DELAY_MS = 1500;
 
-void safeCopy(char* destination, size_t destinationLength, const char* source) {
-    if (destinationLength == 0) {
-        return;
+uint8_t countryIndexFor(const char* code) {
+    for (uint8_t i = 0; i < COUNTRY_COUNT; ++i) {
+        if (code != nullptr && strcmp(COUNTRIES[i], code) == 0) {
+            return i;
+        }
     }
-
-    if (source == nullptr) {
-        source = "";
-    }
-
-    strncpy(destination, source, destinationLength - 1);
-    destination[destinationLength - 1] = '\0';
+    return COUNTRY_COUNT;
 }
 
-bool sameText(const char* a, const char* b) {
-    if (a == nullptr || b == nullptr) {
-        return false;
+uint32_t snapManualFrequency(uint32_t hz) {
+    if (hz < MANUAL_MIN_HZ) {
+        return MANUAL_MIN_HZ;
     }
+    if (hz > MANUAL_MAX_HZ) {
+        return MANUAL_MAX_HZ;
+    }
+    const uint32_t steps = (hz - MANUAL_MIN_HZ + MANUAL_STEP_HZ / 2) / MANUAL_STEP_HZ;
+    return MANUAL_MIN_HZ + steps * MANUAL_STEP_HZ;
+}
 
-    return strcmp(a, b) == 0;
+void formatPresetLabel(uint8_t index, char* destination, size_t length) {
+    if (index >= PRESET_COUNT) {
+        copyText(destination, length, "Unknown site");
+        return;
+    }
+    snprintf(destination, length, "%s %s", PRESETS[index].siteName, PRESETS[index].siteCode);
 }
 }
 
 void FrequencyManager::begin() {
     preferencesOpen_ = preferences_.begin("sondefreq", false);
 
-    findDefaultPreset();
+    countryIndex_ = countryIndexFor(DEFAULT_COUNTRY);
+    if (countryIndex_ >= COUNTRY_COUNT) {
+        countryIndex_ = 0;
+    }
+    presetIndex_ = presetForFrequency(DEFAULT_FREQUENCY_HZ);
+    manualFrequencyHz_ = MANUAL_DEFAULT_HZ;
+
     loadSettings();
 
     bestPresetIndex_ = presetIndex_;
-    scanEnabled_ = false;
-    locked_ = false;
-    lastTuneMs_ = millis();
-    lastRssiDbm_ = -127;
-    bestRssiDbm_ = -127;
     bestFrequencyHz_ = currentFrequencyHz();
-    lockedSerial_[0] = '\0';
+    lastTuneMs_ = millis();
 }
 
 void FrequencyManager::update() {
-    if (!preferencesOpen_ || !settingsDirty_) {
+    if (!preferencesOpen_ || !savePending_ ||
+        static_cast<int32_t>(millis() - saveDueMs_) < 0) {
         return;
     }
 
-    const int32_t due =
-        static_cast<int32_t>(millis() - settingsSaveDueMs_);
-
-    if (due < 0) {
-        return;
-    }
-
-    settingsDirty_ = false;
-
-    preferences_.putString("country", currentCountry());
+    savePending_ = false;
+    preferences_.putString("country", country());
     preferences_.putBool("preset", presetMode_);
     preferences_.putUInt("manual", manualFrequencyHz_);
-    preferences_.putUInt("presetHz", FrequencyConfig::PRESETS[presetIndex_].frequencyHz);
+    preferences_.putUInt("presetHz", PRESETS[presetIndex_].frequencyHz);
 }
 
-
-uint32_t FrequencyManager::currentFrequencyHz() const {
-    return presetMode_
-        ? FrequencyConfig::PRESETS[presetIndex_].frequencyHz
-        : manualFrequencyHz_;
-}
-
-uint32_t FrequencyManager::manualFrequencyHz() const {
-    return manualFrequencyHz_;
-}
-
-const char* FrequencyManager::currentCountry() const {
-    return FrequencyConfig::COUNTRIES[countryIndex_];
-}
-
-const char* FrequencyManager::currentSiteName() const {
-    return presetMode_ ? FrequencyConfig::PRESETS[presetIndex_].siteName : "Set Freq";
-}
-
-const char* FrequencyManager::currentSiteCode() const {
-    return presetMode_ ? FrequencyConfig::PRESETS[presetIndex_].siteCode : "Manual";
-}
-
-const char* FrequencyManager::currentPresetLabel() const {
-    static char label[40];
-    copyLabelForPreset(presetIndex_, label, sizeof(label));
-    return label;
-}
-
-uint32_t FrequencyManager::selectNextPreset() {
-    resetLock();
-
-    if (!presetMode_) {
-        return adjustManualFrequency(1);
+void FrequencyManager::loadSettings() {
+    if (!preferencesOpen_) {
+        return;
     }
 
-    presetIndex_ = nextPresetInCountry(1);
-    saveSettings();
+    const String storedCountry = preferences_.getString("country", DEFAULT_COUNTRY);
+    const uint8_t index = countryIndexFor(storedCountry.c_str());
+    if (index < COUNTRY_COUNT) {
+        countryIndex_ = index;
+    }
+
+    presetMode_ = preferences_.getBool("preset", true);
+    manualFrequencyHz_ = snapManualFrequency(preferences_.getUInt("manual", MANUAL_DEFAULT_HZ));
+    presetIndex_ = presetForFrequency(preferences_.getUInt("presetHz", DEFAULT_FREQUENCY_HZ));
+}
+
+void FrequencyManager::scheduleSave() {
+    if (preferencesOpen_) {
+        savePending_ = true;
+        saveDueMs_ = millis() + SAVE_DELAY_MS;
+    }
+}
+
+void FrequencyManager::tuningChanged(bool stopScan) {
+    locked_ = false;
+    lockedSerial_[0] = '\0';
+    if (stopScan) {
+        scanEnabled_ = false;
+    }
+    scheduleSave();
+}
+
+const char* FrequencyManager::country() const {
+    return COUNTRIES[countryIndex_];
+}
+
+uint32_t FrequencyManager::currentFrequencyHz() const {
+    return presetMode_ ? PRESETS[presetIndex_].frequencyHz : manualFrequencyHz_;
+}
+
+uint32_t FrequencyManager::stepPreset(int8_t direction) {
+    if (!presetMode_) {
+        return stepManualFrequency(direction);
+    }
+
+    presetIndex_ = nextPresetInCountry(direction);
+    tuningChanged(false);
     return currentFrequencyHz();
 }
 
-uint32_t FrequencyManager::selectPreviousPreset() {
-    resetLock();
+// Manual steps wrap around the allowed band.
+uint32_t FrequencyManager::stepManualFrequency(int8_t steps) {
+    int32_t next = static_cast<int32_t>(manualFrequencyHz_) +
+                   steps * static_cast<int32_t>(MANUAL_STEP_HZ);
 
-    if (!presetMode_) {
-        return adjustManualFrequency(-1);
+    if (next < static_cast<int32_t>(MANUAL_MIN_HZ)) {
+        next = MANUAL_MAX_HZ;
+    } else if (next > static_cast<int32_t>(MANUAL_MAX_HZ)) {
+        next = MANUAL_MIN_HZ;
     }
 
-    presetIndex_ = nextPresetInCountry(-1);
-    saveSettings();
+    manualFrequencyHz_ = static_cast<uint32_t>(next);
+    presetMode_ = false;
+    tuningChanged(false);
     return currentFrequencyHz();
 }
 
@@ -127,35 +146,14 @@ bool FrequencyManager::toggleScan() {
         bestRssiDbm_ = -127;
         bestFrequencyHz_ = currentFrequencyHz();
         bestPresetIndex_ = presetIndex_;
-        lastTuneMs_ = 0;
+        lastTuneMs_ = 0;  // retune straight away
     }
-
     return scanEnabled_;
-}
-
-void FrequencyManager::stopScan() {
-    scanEnabled_ = false;
-    locked_ = false;
-    lockedSerial_[0] = '\0';
-}
-
-bool FrequencyManager::scanEnabled() const {
-    return scanEnabled_;
-}
-
-bool FrequencyManager::locked() const {
-    return locked_;
-}
-
-bool FrequencyManager::presetMode() const {
-    return presetMode_;
 }
 
 bool FrequencyManager::toggleSourceMode() {
     presetMode_ = !presetMode_;
-    resetLock();
-    scanEnabled_ = false;
-    saveSettings();
+    tuningChanged(true);
     return presetMode_;
 }
 
@@ -163,136 +161,69 @@ bool FrequencyManager::setPresetMode(bool enabled) {
     if (presetMode_ == enabled) {
         return false;
     }
-
     presetMode_ = enabled;
-    resetLock();
-    scanEnabled_ = false;
-    saveSettings();
+    tuningChanged(true);
     return true;
+}
+
+void FrequencyManager::selectCountry(uint8_t index) {
+    countryIndex_ = index;
+    presetIndex_ = firstPresetInCountry();
+    tuningChanged(true);
 }
 
 bool FrequencyManager::selectNextCountry() {
-    if (FrequencyConfig::COUNTRY_COUNT == 0) {
+    if (COUNTRY_COUNT == 0) {
         return false;
     }
-
-    countryIndex_ =
-        static_cast<uint8_t>((countryIndex_ + 1) % FrequencyConfig::COUNTRY_COUNT);
-    presetIndex_ = firstPresetForCountry();
-    resetLock();
-    scanEnabled_ = false;
-    saveSettings();
+    selectCountry(static_cast<uint8_t>((countryIndex_ + 1) % COUNTRY_COUNT));
     return true;
 }
 
-bool FrequencyManager::selectPreviousCountry() {
-    if (FrequencyConfig::COUNTRY_COUNT == 0) {
+bool FrequencyManager::setCountry(const char* code) {
+    const uint8_t index = countryIndexFor(code);
+    if (index >= COUNTRY_COUNT || index == countryIndex_) {
         return false;
     }
-
-    if (countryIndex_ == 0) {
-        countryIndex_ = FrequencyConfig::COUNTRY_COUNT - 1;
-    } else {
-        --countryIndex_;
-    }
-
-    presetIndex_ = firstPresetForCountry();
-    resetLock();
-    scanEnabled_ = false;
-    saveSettings();
-    return true;
-}
-
-bool FrequencyManager::setCountry(const char* country) {
-    const uint8_t nextIndex = countryIndexForCode(country);
-
-    if (nextIndex >= FrequencyConfig::COUNTRY_COUNT) {
-        return false;
-    }
-
-    if (nextIndex == countryIndex_) {
-        return false;
-    }
-
-    countryIndex_ = nextIndex;
-    presetIndex_ = firstPresetForCountry();
-    resetLock();
-    scanEnabled_ = false;
-    saveSettings();
+    selectCountry(index);
     return true;
 }
 
 bool FrequencyManager::setManualFrequencyHz(uint32_t frequencyHz) {
-    const uint32_t clamped = clampManualFrequency(frequencyHz);
-
-    if (manualFrequencyHz_ == clamped && !presetMode_) {
+    const uint32_t snapped = snapManualFrequency(frequencyHz);
+    if (manualFrequencyHz_ == snapped && !presetMode_) {
         return false;
     }
 
-    manualFrequencyHz_ = clamped;
+    manualFrequencyHz_ = snapped;
     presetMode_ = false;
-    resetLock();
-    scanEnabled_ = false;
-    saveSettings();
+    tuningChanged(true);
     return true;
-}
-
-uint32_t FrequencyManager::adjustManualFrequency(int8_t steps) {
-    int32_t next = static_cast<int32_t>(manualFrequencyHz_) +
-        static_cast<int32_t>(steps) * static_cast<int32_t>(FrequencyConfig::MANUAL_STEP_HZ);
-
-    if (next < static_cast<int32_t>(FrequencyConfig::MANUAL_MIN_FREQUENCY_HZ)) {
-        next = static_cast<int32_t>(FrequencyConfig::MANUAL_MAX_FREQUENCY_HZ);
-    } else if (next > static_cast<int32_t>(FrequencyConfig::MANUAL_MAX_FREQUENCY_HZ)) {
-        next = static_cast<int32_t>(FrequencyConfig::MANUAL_MIN_FREQUENCY_HZ);
-    }
-
-    manualFrequencyHz_ = static_cast<uint32_t>(next);
-    presetMode_ = false;
-    resetLock();
-    saveSettings();
-    return currentFrequencyHz();
 }
 
 bool FrequencyManager::shouldAdvanceScan(bool receiverSearching, uint32_t nowMs) const {
     if (!scanEnabled_ || locked_ || !receiverSearching) {
         return false;
     }
-
-    if (lastTuneMs_ == 0) {
-        return true;
-    }
-
-    return nowMs - lastTuneMs_ >= FrequencyConfig::SCAN_DWELL_MS;
+    return lastTuneMs_ == 0 || nowMs - lastTuneMs_ >= SCAN_DWELL_MS;
 }
 
+// Scan steps are not saved: the stored frequency is the one the user chose.
 uint32_t FrequencyManager::advanceScan(uint32_t nowMs) {
     if (presetMode_) {
         presetIndex_ = nextPresetInCountry(1);
     } else {
-        uint32_t next = manualFrequencyHz_ + FrequencyConfig::MANUAL_STEP_HZ;
-
-        if (next > FrequencyConfig::MANUAL_MAX_FREQUENCY_HZ) {
-            next = FrequencyConfig::MANUAL_MIN_FREQUENCY_HZ;
+        manualFrequencyHz_ += MANUAL_STEP_HZ;
+        if (manualFrequencyHz_ > MANUAL_MAX_HZ) {
+            manualFrequencyHz_ = MANUAL_MIN_HZ;
         }
-
-        manualFrequencyHz_ = next;
     }
 
     lastTuneMs_ = nowMs;
-    lastRssiDbm_ = -127;
-
     return currentFrequencyHz();
 }
 
-void FrequencyManager::noteTuned(uint32_t nowMs) {
-    lastTuneMs_ = nowMs;
-    lastRssiDbm_ = -127;
-}
-
 void FrequencyManager::noteFrameRssi(int8_t rssiDbm) {
-    lastRssiDbm_ = rssiDbm;
-
     if (rssiDbm > bestRssiDbm_) {
         bestRssiDbm_ = rssiDbm;
         bestFrequencyHz_ = currentFrequencyHz();
@@ -300,254 +231,113 @@ void FrequencyManager::noteFrameRssi(int8_t rssiDbm) {
     }
 }
 
-void FrequencyManager::noteValidFrame(
-    const char* serial,
-    int8_t rssiDbm,
-    uint32_t nowMs
-) {
+// A good frame while scanning locks onto that sonde.
+void FrequencyManager::noteValidFrame(const char* serial, int8_t rssiDbm, uint32_t nowMs) {
     noteFrameRssi(rssiDbm);
     lastTuneMs_ = nowMs;
 
     if (scanEnabled_) {
         scanEnabled_ = false;
         locked_ = true;
-        copySerial(serial);
+        copyText(lockedSerial_, serial);
     }
 }
 
 FrequencyStatus FrequencyManager::status(uint32_t nowMs) const {
-    FrequencyStatus value;
+    FrequencyStatus s;
 
-    value.scanEnabled = scanEnabled_;
-    value.locked = locked_;
-    value.presetMode = presetMode_;
-    value.manualMode = !presetMode_;
-    value.presetIndex = presetPositionInCountry(presetIndex_);
-    value.presetCount = presetCountForCountry();
-    value.countryIndex = countryIndex_;
-    value.countryCount = FrequencyConfig::COUNTRY_COUNT;
-    value.currentFrequencyHz = currentFrequencyHz();
-    value.manualFrequencyHz = manualFrequencyHz_;
-    value.bestFrequencyHz = bestFrequencyHz_;
-    value.scanDwellMs = FrequencyConfig::SCAN_DWELL_MS;
-    value.scanStepHz = FrequencyConfig::MANUAL_STEP_HZ;
-    value.msOnFrequency =
-        nowMs >= lastTuneMs_
-            ? nowMs - lastTuneMs_
-            : 0;
+    s.scanEnabled = scanEnabled_;
+    s.locked = locked_;
+    s.presetMode = presetMode_;
+    s.presetIndex = positionInCountry(presetIndex_);
+    s.presetCount = presetsInCountry();
+    s.currentFrequencyHz = currentFrequencyHz();
+    s.manualFrequencyHz = manualFrequencyHz_;
+    s.msOnFrequency = nowMs >= lastTuneMs_ ? nowMs - lastTuneMs_ : 0;
+    s.scanDwellMs = SCAN_DWELL_MS;
+    s.scanStepHz = MANUAL_STEP_HZ;
+    s.bestFrequencyHz = bestFrequencyHz_;
+    s.bestRssiDbm = bestRssiDbm_;
 
-    value.lastRssiDbm = lastRssiDbm_;
-    value.bestRssiDbm = bestRssiDbm_;
-
-    if (locked_) {
-        safeCopy(value.mode, sizeof(value.mode), "Locked");
-    } else if (scanEnabled_) {
-        safeCopy(value.mode, sizeof(value.mode), "Scanning");
-    } else {
-        safeCopy(value.mode, sizeof(value.mode), "Fixed");
-    }
-
-    safeCopy(value.sourceMode, sizeof(value.sourceMode), presetMode_ ? "Preset" : "Set Freq");
-    safeCopy(value.lockedSerial, sizeof(value.lockedSerial), lockedSerial_);
-    safeCopy(value.currentCountry, sizeof(value.currentCountry), currentCountry());
-    safeCopy(value.currentSiteName, sizeof(value.currentSiteName), currentSiteName());
-    safeCopy(value.currentSiteCode, sizeof(value.currentSiteCode), currentSiteCode());
+    copyText(s.mode, locked_ ? "Locked" : scanEnabled_ ? "Scanning" : "Fixed");
+    copyText(s.sourceMode, presetMode_ ? "Preset" : "Set Freq");
+    copyText(s.lockedSerial, lockedSerial_);
+    copyText(s.country, country());
+    copyText(s.siteName, presetMode_ ? PRESETS[presetIndex_].siteName : "Set Freq");
+    copyText(s.siteCode, presetMode_ ? PRESETS[presetIndex_].siteCode : "Manual");
 
     if (presetMode_) {
-        copyLabelForPreset(presetIndex_, value.currentPresetLabel, sizeof(value.currentPresetLabel));
+        formatPresetLabel(presetIndex_, s.presetLabel, sizeof(s.presetLabel));
     } else {
-        safeCopy(value.currentPresetLabel, sizeof(value.currentPresetLabel), "Set Freq Manual");
+        copyText(s.presetLabel, "Set Freq Manual");
     }
 
     if (bestFrequencyHz_ != 0 && bestRssiDbm_ > -127) {
-        safeCopy(value.bestCountry, sizeof(value.bestCountry), FrequencyConfig::PRESETS[bestPresetIndex_].country);
-        safeCopy(value.bestSiteName, sizeof(value.bestSiteName), FrequencyConfig::PRESETS[bestPresetIndex_].siteName);
-        safeCopy(value.bestSiteCode, sizeof(value.bestSiteCode), FrequencyConfig::PRESETS[bestPresetIndex_].siteCode);
-        copyLabelForPreset(bestPresetIndex_, value.bestPresetLabel, sizeof(value.bestPresetLabel));
+        formatPresetLabel(bestPresetIndex_, s.bestPresetLabel, sizeof(s.bestPresetLabel));
     }
-
-    return value;
+    return s;
 }
 
-void FrequencyManager::loadSettings() {
-    if (!preferencesOpen_) {
-        return;
-    }
-
-    const String country = preferences_.getString("country", FrequencyConfig::DEFAULT_COUNTRY);
-    const uint8_t storedCountry = countryIndexForCode(country.c_str());
-
-    if (storedCountry < FrequencyConfig::COUNTRY_COUNT) {
-        countryIndex_ = storedCountry;
-    }
-
-    presetMode_ = preferences_.getBool("preset", true);
-    manualFrequencyHz_ = clampManualFrequency(
-        preferences_.getUInt("manual", FrequencyConfig::MANUAL_DEFAULT_FREQUENCY_HZ)
-    );
-
-    const uint32_t storedPresetFrequency =
-        preferences_.getUInt("presetHz", FrequencyConfig::DEFAULT_FREQUENCY_HZ);
-
-    presetIndex_ = firstPresetForCountry();
-
-    for (uint8_t i = 0; i < FrequencyConfig::PRESET_COUNT; ++i) {
-        if (countryMatches(i) &&
-            FrequencyConfig::PRESETS[i].frequencyHz == storedPresetFrequency) {
-            presetIndex_ = i;
-            break;
-        }
-    }
-}
-
-void FrequencyManager::saveSettings() {
-    if (!preferencesOpen_) {
-        return;
-    }
-
-    // NVS writes are slow enough to be noticeable if they happen on every
-    // Z/X/G/V step. Save shortly after changes settle instead.
-    settingsDirty_ = true;
-    settingsSaveDueMs_ = millis() + SETTINGS_SAVE_DELAY_MS;
-}
-
-void FrequencyManager::findDefaultPreset() {
-    countryIndex_ = countryIndexForCode(FrequencyConfig::DEFAULT_COUNTRY);
-
-    if (countryIndex_ >= FrequencyConfig::COUNTRY_COUNT) {
-        countryIndex_ = 0;
-    }
-
-    presetIndex_ = firstPresetForCountry();
-
-    for (uint8_t i = 0; i < FrequencyConfig::PRESET_COUNT; ++i) {
-        if (countryMatches(i) &&
-            FrequencyConfig::PRESETS[i].frequencyHz == FrequencyConfig::DEFAULT_FREQUENCY_HZ) {
-            presetIndex_ = i;
-            return;
-        }
-    }
-}
-
-bool FrequencyManager::countryMatches(uint8_t presetIndex) const {
-    if (presetIndex >= FrequencyConfig::PRESET_COUNT) {
-        return false;
-    }
-
-    return sameText(FrequencyConfig::PRESETS[presetIndex].country, currentCountry());
-}
-
-uint8_t FrequencyManager::firstPresetForCountry() const {
-    for (uint8_t i = 0; i < FrequencyConfig::PRESET_COUNT; ++i) {
-        if (countryMatches(i)) {
+// Preset matching the frequency in the current country, else its first preset.
+uint8_t FrequencyManager::presetForFrequency(uint32_t frequencyHz) const {
+    for (uint8_t i = 0; i < PRESET_COUNT; ++i) {
+        if (inCountry(i) && PRESETS[i].frequencyHz == frequencyHz) {
             return i;
         }
     }
-
-    return 0;
+    return firstPresetInCountry();
 }
 
-uint8_t FrequencyManager::presetPositionInCountry(uint8_t presetIndex) const {
-    uint8_t position = 0;
-
-    for (uint8_t i = 0; i < FrequencyConfig::PRESET_COUNT; ++i) {
-        if (!countryMatches(i)) {
-            continue;
-        }
-
-        if (i == presetIndex) {
-            return position;
-        }
-
-        ++position;
-    }
-
-    return 0;
+bool FrequencyManager::inCountry(uint8_t presetIndex) const {
+    return presetIndex < PRESET_COUNT && strcmp(PRESETS[presetIndex].country, country()) == 0;
 }
 
-uint8_t FrequencyManager::presetCountForCountry() const {
-    uint8_t count = 0;
-
-    for (uint8_t i = 0; i < FrequencyConfig::PRESET_COUNT; ++i) {
-        if (countryMatches(i)) {
-            ++count;
+uint8_t FrequencyManager::firstPresetInCountry() const {
+    for (uint8_t i = 0; i < PRESET_COUNT; ++i) {
+        if (inCountry(i)) {
+            return i;
         }
     }
-
-    return count > 0 ? count : 1;
+    return 0;
 }
 
 uint8_t FrequencyManager::nextPresetInCountry(int8_t direction) const {
-    if (FrequencyConfig::PRESET_COUNT == 0) {
-        return 0;
-    }
-
     int16_t index = presetIndex_;
 
-    for (uint8_t attempts = 0; attempts < FrequencyConfig::PRESET_COUNT; ++attempts) {
+    for (uint8_t attempt = 0; attempt < PRESET_COUNT; ++attempt) {
         index += direction >= 0 ? 1 : -1;
-
         if (index < 0) {
-            index = FrequencyConfig::PRESET_COUNT - 1;
-        } else if (index >= FrequencyConfig::PRESET_COUNT) {
+            index = PRESET_COUNT - 1;
+        } else if (index >= PRESET_COUNT) {
             index = 0;
         }
-
-        if (countryMatches(static_cast<uint8_t>(index))) {
+        if (inCountry(static_cast<uint8_t>(index))) {
             return static_cast<uint8_t>(index);
         }
     }
-
-    return firstPresetForCountry();
+    return firstPresetInCountry();
 }
 
-uint8_t FrequencyManager::countryIndexForCode(const char* country) const {
-    for (uint8_t i = 0; i < FrequencyConfig::COUNTRY_COUNT; ++i) {
-        if (sameText(FrequencyConfig::COUNTRIES[i], country)) {
-            return i;
+uint8_t FrequencyManager::positionInCountry(uint8_t presetIndex) const {
+    uint8_t position = 0;
+    for (uint8_t i = 0; i < PRESET_COUNT; ++i) {
+        if (!inCountry(i)) {
+            continue;
+        }
+        if (i == presetIndex) {
+            return position;
+        }
+        ++position;
+    }
+    return 0;
+}
+
+uint8_t FrequencyManager::presetsInCountry() const {
+    uint8_t count = 0;
+    for (uint8_t i = 0; i < PRESET_COUNT; ++i) {
+        if (inCountry(i)) {
+            ++count;
         }
     }
-
-    return FrequencyConfig::COUNTRY_COUNT;
-}
-
-void FrequencyManager::copySerial(const char* serial) {
-    safeCopy(lockedSerial_, sizeof(lockedSerial_), serial);
-}
-
-void FrequencyManager::resetLock() {
-    locked_ = false;
-    lockedSerial_[0] = '\0';
-}
-
-uint32_t FrequencyManager::clampManualFrequency(uint32_t frequencyHz) const {
-    if (frequencyHz < FrequencyConfig::MANUAL_MIN_FREQUENCY_HZ) {
-        return FrequencyConfig::MANUAL_MIN_FREQUENCY_HZ;
-    }
-
-    if (frequencyHz > FrequencyConfig::MANUAL_MAX_FREQUENCY_HZ) {
-        return FrequencyConfig::MANUAL_MAX_FREQUENCY_HZ;
-    }
-
-    const uint32_t offset = frequencyHz - FrequencyConfig::MANUAL_MIN_FREQUENCY_HZ;
-    const uint32_t steps =
-        (offset + FrequencyConfig::MANUAL_STEP_HZ / 2) / FrequencyConfig::MANUAL_STEP_HZ;
-
-    return FrequencyConfig::MANUAL_MIN_FREQUENCY_HZ +
-        steps * FrequencyConfig::MANUAL_STEP_HZ;
-}
-
-void FrequencyManager::copyLabelForPreset(uint8_t index, char* destination, size_t length) const {
-    if (index >= FrequencyConfig::PRESET_COUNT) {
-        safeCopy(destination, length, "Unknown site");
-        return;
-    }
-
-    snprintf(
-        destination,
-        length,
-        "%s %s",
-        FrequencyConfig::PRESETS[index].siteName,
-        FrequencyConfig::PRESETS[index].siteCode
-    );
+    return count > 0 ? count : 1;
 }

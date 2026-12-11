@@ -2,15 +2,26 @@
 
 **SondeDeck** is a handheld RS41 radiosonde recovery receiver firmware for the **LilyGO T-Deck Plus**.
 
+Repository: <https://github.com/aarondrew313/SondeDeck> · Project page: <https://a-net.dev/products/sondedeck/>
+
 It uses the onboard **SX1262** radio to receive RS41 radiosonde frames, decodes telemetry on-device, displays recovery/navigation information on the TFT, supports optional SD logging, and provides a phone-friendly web dashboard over Wi-Fi.
 
 > SondeDeck can query SondeHub predictions in read-only mode, but it is not affiliated with or endorsed by SondeHub.
 
 ## Current release
 
-**Version:** v1.3
+**Version:** v2.0
 
-v1.3 adds country-aware launch-site frequency presets, preset/manual frequency source modes, 0.1 MHz manual scan stepping, and web-panel controls for device settings.
+v2.0 is a rewrite of the source tree. On the device it works the same as v1.3, but the code is reorganised into small modules with new file and type names, so it is not source-compatible with v1.x: files from older versions cannot be dropped into this tree. See [CHANGES.md](CHANGES.md) for details.
+
+## v2.0 highlights
+
+- Source split into small modules under `src/` (see [Source layout](#source-layout))
+- TFT_eSPI trimmed to the ST7789/ESP32-S3 parts and configured from `platformio.ini`
+- Web dashboard restyled to match the [a-net.dev](https://a-net.dev/products/sondedeck/) site
+- Web status pills now match the device's top bar exactly
+- SensorLib pinned to 0.4.1; TinyGPSPlus licence included
+- The splash and About screens show the SondeDeck name
 
 ## Supported hardware
 
@@ -65,9 +76,9 @@ Not currently supported:
 - Touch input enable/disable setting
 - Splash, Help, status-icon Help, and About pages
 
-## v1.3 highlights
+## Launch-site presets
 
-v1.3 updates the frequency system so presets are no longer just bare frequencies. Each preset now stores:
+Since v1.3, each frequency preset stores the country, frequency, site name and WMO site code:
 
 ```cpp
 {"UK", 403400000UL, "Castor Bay", "03918"}
@@ -145,7 +156,7 @@ Country, source mode and manual frequency are stored in ESP32 flash using Prefer
 
 ## Web panel
 
-The web panel is no longer display-only. It now includes controls for:
+The web panel shows live status and includes controls for:
 
 - Country selection
 - Preset / Set Freq source mode
@@ -426,30 +437,41 @@ If no SD card is present, SondeDeck continues running normally without logging.
 
 ## Configuration files
 
-Important project configuration files:
+Settings you are most likely to change:
 
 ```text
-src/config/version.h
-src/config/wifi_config.h
-src/config/frequency_config.h
-src/board_pins.h
+src/config/version.h            app name, version and About screen text
+src/config/network_config.h     default Wi-Fi credentials, SondeHub URL and poll intervals
+src/config/frequency_presets.h  countries, launch-site presets and manual tuning range
+src/config/board_pins.h         T-Deck Plus pin map
+src/config/radio_config.h       RS41 modem settings
+src/config/debug_config.h       how much is printed on the serial port
 ```
 
-Version information is set in:
+Display driver settings (ST7789 pins, SPI speed, fonts) are passed to TFT_eSPI as build flags in `platformio.ini`, so the vendored library needs no editing.
+
+## Source layout
 
 ```text
-src/config/version.h
-```
-
-For v1.3:
-
-```cpp
-constexpr const char* VERSION = "v1.3";
+src/main.cpp        hands over to app::setup() / app::loop()
+src/app/            the main loop, input handling, web mode and frame handling
+src/config/         compile-time settings
+src/models/         plain data structs shared between modules
+src/decoder/        RS41 de-whitening, Reed-Solomon correction and telemetry decode
+src/radio/          SX1262 receiver, long-packet helper and frequency manager
+src/gps/            local GPS (TinyGPSPlus)
+src/navigation/     geodesy helpers and range/bearing to the sonde
+src/input/          keyboard, trackball and touch
+src/power/          battery monitor and backlight settings
+src/storage/        SD card logging
+src/network/        Wi-Fi, web dashboard server, status JSON and the dashboard page
+src/prediction/     SondeHub landing prediction client
+src/ui/             drawing helpers, layout, and one file per screen in ui/pages/
 ```
 
 ## Building
 
-Install PlatformIO, then from the project root run:
+Clone the repository, install [PlatformIO](https://platformio.org/), then from the project root run:
 
 ```powershell
 pio run
@@ -460,6 +482,10 @@ Upload to the T-Deck Plus:
 ```powershell
 pio run -t upload
 ```
+
+Dependencies listed under `lib_deps` (Semtech SX126x driver, SensorLib) are downloaded automatically on the first build. TFT_eSPI and TinyGPSPlus are vendored in `lib/`.
+
+Wi-Fi credentials are best set from the device's Online page. If you put defaults in `src/config/network_config.h`, do not commit them.
 
 Open serial monitor:
 

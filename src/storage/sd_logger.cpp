@@ -3,10 +3,9 @@
 #include <SD.h>
 #include <SPI.h>
 #include <ctype.h>
-#include <math.h>
-#include <string.h>
 
-#include "../board_pins.h"
+#include "../config/board_pins.h"
+#include "../util/text.h"
 
 namespace {
 constexpr const char* LOG_DIR = "/logs";
@@ -15,18 +14,37 @@ constexpr const char* INDEX_PATH = "/logs/index.csv";
 constexpr const char* LATEST_PATH = "/logs/latest.csv";
 constexpr const char* LAST_SEEN_PATH = "/logs/last_seen.txt";
 
-void safeCopy(char* destination, size_t destinationLength, const char* source) {
-    if (destinationLength == 0) {
-        return;
-    }
+constexpr const char* TRACK_HEADER =
+    "timestamp_ms,serial,frame,rssi_dbm,"
+    "sonde_gps_valid,sonde_lat,sonde_lon,sonde_alt_m,"
+    "sonde_hspeed_mps,sonde_vspeed_mps,sonde_heading_deg,sonde_sats,pdop,"
+    "gps_week,gps_tow_ms,"
+    "local_fix,local_lat,local_lon,local_alt_m,local_sats,"
+    "range_m,bearing_deg,elevation_deg,straight_line_m,relative_alt_m,"
+    "battery_percent,battery_voltage";
 
-    strncpy(destination, source, destinationLength - 1);
-    destination[destinationLength - 1] = '\0';
+constexpr const char* INDEX_HEADER = "timestamp_ms,event,serial,track_path,summary_path";
+
+// Keeps only characters that are safe in a directory name.
+void serialForPath(const char* input, char* output, size_t length) {
+    size_t written = 0;
+    for (const char* p = input != nullptr ? input : ""; *p != '\0' && written + 1 < length; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (isalnum(c) || c == '-' || c == '_') {
+            output[written++] = static_cast<char>(c);
+        }
+    }
+    output[written] = '\0';
+
+    if (written == 0) {
+        copyText(output, length, "UNKNOWN");
+    }
 }
 
-void printCsvString(File& file, const char* value) {
-    file.print('"');
+// ---- CSV and key=value helpers ----
 
+void csvText(File& file, const char* value) {
+    file.print('"');
     for (const char* p = value; *p != '\0'; ++p) {
         if (*p == '"') {
             file.print("\"\"");
@@ -34,129 +52,79 @@ void printCsvString(File& file, const char* value) {
             file.print(*p);
         }
     }
-
     file.print('"');
 }
 
-void printDoubleOrBlank(File& file, double value, uint8_t decimals) {
-    if (!isfinite(value)) {
-        return;
+template <typename T>
+void csvValue(File& file, T value) {
+    file.print(',');
+    file.print(value);
+}
+
+// Unknown values are left as empty CSV cells.
+void csvNumber(File& file, double value, uint8_t decimals) {
+    file.print(',');
+    if (isfinite(value)) {
+        file.print(value, decimals);
     }
-
-    file.print(value, decimals);
 }
 
-void writeTrackHeader(File& file) {
-    file.println(
-        "timestamp_ms,"
-        "serial,"
-        "frame,"
-        "rssi_dbm,"
-        "sonde_gps_valid,"
-        "sonde_lat,"
-        "sonde_lon,"
-        "sonde_alt_m,"
-        "sonde_hspeed_mps,"
-        "sonde_vspeed_mps,"
-        "sonde_heading_deg,"
-        "sonde_sats,"
-        "pdop,"
-        "gps_week,"
-        "gps_tow_ms,"
-        "local_fix,"
-        "local_lat,"
-        "local_lon,"
-        "local_alt_m,"
-        "local_sats,"
-        "range_m,"
-        "bearing_deg,"
-        "elevation_deg,"
-        "straight_line_m,"
-        "relative_alt_m,"
-        "battery_percent,"
-        "battery_voltage"
-    );
+template <typename T>
+void keyValue(File& file, const char* key, T value) {
+    file.print(key);
+    file.print('=');
+    file.println(value);
 }
 
-void writeIndexHeader(File& file) {
-    file.println(
-        "timestamp_ms,"
-        "event,"
-        "serial,"
-        "track_path,"
-        "summary_path"
-    );
+void keyValue(File& file, const char* key, double value, uint8_t decimals) {
+    file.print(key);
+    file.print('=');
+    file.println(value, decimals);
+}
+
+bool fileIsEmpty(const char* path) {
+    if (!SD.exists(path)) {
+        return true;
+    }
+    File existing = SD.open(path, FILE_READ);
+    if (!existing) {
+        return false;
+    }
+    const bool empty = existing.size() == 0;
+    existing.close();
+    return empty;
 }
 }
 
 bool SdLogger::begin() {
-    pinMode(BoardPins::SD_CS, OUTPUT);
-    pinMode(BoardPins::DISPLAY_CS, OUTPUT);
-    pinMode(BoardPins::RADIO_NSS, OUTPUT);
-
-    digitalWrite(BoardPins::SD_CS, HIGH);
-    digitalWrite(BoardPins::DISPLAY_CS, HIGH);
-    digitalWrite(BoardPins::RADIO_NSS, HIGH);
-
-    SPI.begin(
-        BoardPins::SPI_SCK,
-        BoardPins::SPI_MISO,
-        BoardPins::SPI_MOSI
-    );
+    for (int pin : {BoardPins::SD_CS, BoardPins::DISPLAY_CS, BoardPins::RADIO_NSS}) {
+        pinMode(pin, OUTPUT);
+        digitalWrite(pin, HIGH);
+    }
+    SPI.begin(BoardPins::SPI_SCK, BoardPins::SPI_MISO, BoardPins::SPI_MOSI);
 
     available_ = SD.begin(BoardPins::SD_CS, SPI, 25000000);
-
-    if (!available_) {
+    if (!ensureReady()) {
         enabled_ = false;
-        directoriesReady_ = false;
-        setError("No SD card");
-        return false;
-    }
-
-    directoriesReady_ = ensureBaseDirectories();
-
-    if (!directoriesReady_) {
-        enabled_ = false;
-        setError("Could not create log dirs");
         return false;
     }
 
     enabled_ = true;
     lastWriteOk_ = true;
-    clearError();
+    lastError_[0] = '\0';
     return true;
 }
 
-bool SdLogger::available() const {
-    return available_;
-}
-
-bool SdLogger::enabled() const {
-    return enabled_;
-}
-
-void SdLogger::setEnabled(bool enabled) {
-    if (!available_) {
-        enabled_ = false;
-        setError("No SD card");
-        return;
-    }
-
-    if (!directoriesReady_ && !ensureBaseDirectories()) {
-        enabled_ = false;
-        setError("Could not create log dirs");
-        return;
-    }
-
-    enabled_ = enabled;
-
-    if (enabled_) {
-        clearError();
-    }
-}
-
 bool SdLogger::toggleEnabled() {
-    setEnabled(!enabled_);
+    if (!ensureReady()) {
+        enabled_ = false;
+        return false;
+    }
+
+    enabled_ = !enabled_;
+    if (enabled_) {
+        lastError_[0] = '\0';
+    }
     return enabled_;
 }
 
@@ -166,521 +134,239 @@ void SdLogger::resetSessionCounter() {
 }
 
 LoggerStatus SdLogger::status() const {
-    LoggerStatus value;
-    value.available = available_;
-    value.enabled = enabled_;
-    value.lastWriteOk = lastWriteOk_;
-    value.framesLogged = framesLogged_;
-
-    safeCopy(value.activeSerial, sizeof(value.activeSerial), activeSerial_);
-    safeCopy(value.activePath, sizeof(value.activePath), activePath_);
-    safeCopy(value.historyRoot, sizeof(value.historyRoot), SONDES_DIR);
-    safeCopy(value.lastError, sizeof(value.lastError), lastError_);
-
-    return value;
+    LoggerStatus s;
+    s.available = available_;
+    s.enabled = enabled_;
+    s.lastWriteOk = lastWriteOk_;
+    s.framesLogged = framesLogged_;
+    copyText(s.activeSerial, activeSerial_);
+    copyText(s.activePath, activePath_);
+    copyText(s.lastError, lastError_);
+    return s;
 }
 
-bool SdLogger::logFrame(
-    const SondeTelemetry& telemetry,
-    bool gpsPositionUsable,
-    const NavigationInfo& navigation,
-    const BatteryState& battery,
-    uint32_t timestampMs
-) {
-    if (!enabled_) {
-        return false;
-    }
-
-    if (!ensureReady()) {
+bool SdLogger::logFrame(const SondeState& sonde, const NavigationInfo& navigation,
+                        const BatteryState& battery, uint32_t timestampMs) {
+    if (!enabled_ || !ensureReady()) {
         return false;
     }
 
     char serial[12];
-    normaliseSerial(telemetry.serial, serial, sizeof(serial));
+    serialForPath(sonde.telemetry.serial, serial, sizeof(serial));
 
     char sondeDir[40];
-    if (!ensureSondeDirectory(serial, sondeDir, sizeof(sondeDir))) {
-        return false;
+    snprintf(sondeDir, sizeof(sondeDir), "%s/%s", SONDES_DIR, serial);
+    if (!SD.exists(sondeDir) && !SD.mkdir(sondeDir)) {
+        return fail("Could not create sonde dir");
     }
 
     char trackPath[64];
     char summaryPath[64];
+    snprintf(trackPath, sizeof(trackPath), "%s/track.csv", sondeDir);
+    snprintf(summaryPath, sizeof(summaryPath), "%s/summary.txt", sondeDir);
 
-    snprintf(
-        trackPath,
-        sizeof(trackPath),
-        "%s/track.csv",
-        sondeDir
-    );
-
-    snprintf(
-        summaryPath,
-        sizeof(summaryPath),
-        "%s/summary.txt",
-        sondeDir
-    );
-
-    const bool newActiveSerial =
-        strncmp(serial, activeSerial_, sizeof(activeSerial_)) != 0;
-
-    if (newActiveSerial) {
-        safeCopy(activeSerial_, sizeof(activeSerial_), serial);
-        safeCopy(activePath_, sizeof(activePath_), trackPath);
+    if (strcmp(serial, activeSerial_) != 0) {
+        copyText(activeSerial_, serial);
+        copyText(activePath_, trackPath);
         activeSondeFirstSeenMs_ = timestampMs;
         activeSondeFrames_ = 0;
-
-        noteSondeSeen(serial, trackPath, summaryPath, timestampMs);
+        appendIndexEntry(serial, trackPath, summaryPath, timestampMs);
     }
 
-    bool ok = appendTrackFrame(
-        trackPath,
-        telemetry,
-        gpsPositionUsable,
-        navigation,
-        battery,
-        timestampMs
-    );
+    const Frame frame{serial, sonde, navigation, battery, timestampMs};
 
-    ok = appendTrackFrame(
-        LATEST_PATH,
-        telemetry,
-        gpsPositionUsable,
-        navigation,
-        battery,
-        timestampMs
-    ) && ok;
-
-    ok = writeSummary(
-        summaryPath,
-        telemetry,
-        gpsPositionUsable,
-        navigation,
-        battery,
-        timestampMs
-    ) && ok;
-
-    ok = writeLastSeen(
-        telemetry,
-        gpsPositionUsable,
-        navigation,
-        battery,
-        timestampMs
-    ) && ok;
+    // Attempt every file even if one fails, so a single bad file does not
+    // stop the others being updated.
+    bool ok = appendTrackRow(trackPath, frame);
+    ok = appendTrackRow(LATEST_PATH, frame) && ok;
+    ok = writeSummary(summaryPath, frame) && ok;
+    ok = writeLastSeen(frame) && ok;
 
     lastWriteOk_ = ok;
-
     if (ok) {
         ++framesLogged_;
         ++activeSondeFrames_;
-        safeCopy(activePath_, sizeof(activePath_), trackPath);
-        clearError();
+        lastError_[0] = '\0';
     }
-
     return ok;
 }
 
 bool SdLogger::ensureReady() {
     if (!available_) {
-        setError("No SD card");
-        return false;
+        return fail("No SD card");
     }
-
     if (!directoriesReady_) {
-        directoriesReady_ = ensureBaseDirectories();
+        directoriesReady_ = createBaseDirectories();
     }
-
     if (!directoriesReady_) {
-        setError("Could not create log dirs");
-        return false;
+        return fail("Could not create log dirs");
     }
-
     return true;
 }
 
-bool SdLogger::ensureBaseDirectories() {
-    if (!SD.exists(LOG_DIR) && !SD.mkdir(LOG_DIR)) {
-        return false;
-    }
-
-    if (!SD.exists(SONDES_DIR) && !SD.mkdir(SONDES_DIR)) {
+bool SdLogger::createBaseDirectories() {
+    if ((!SD.exists(LOG_DIR) && !SD.mkdir(LOG_DIR)) ||
+        (!SD.exists(SONDES_DIR) && !SD.mkdir(SONDES_DIR))) {
         return false;
     }
 
     if (!SD.exists(INDEX_PATH)) {
         File file = SD.open(INDEX_PATH, FILE_APPEND);
-
         if (!file) {
             return false;
         }
-
-        writeIndexHeader(file);
+        file.println(INDEX_HEADER);
         file.close();
     }
-
     return true;
 }
 
-bool SdLogger::ensureSondeDirectory(
-    const char* serial,
-    char* sondeDir,
-    size_t sondeDirLength
-) {
-    snprintf(
-        sondeDir,
-        sondeDirLength,
-        "%s/%s",
-        SONDES_DIR,
-        serial
-    );
-
-    if (SD.exists(sondeDir)) {
-        return true;
-    }
-
-    if (!SD.mkdir(sondeDir)) {
-        setError("Could not create sonde dir");
-        return false;
-    }
-
-    return true;
-}
-
-bool SdLogger::writeHeaderIfNeeded(const char* path) {
-    bool needsHeader = !SD.exists(path);
-
-    if (!needsHeader) {
-        File existing = SD.open(path, FILE_READ);
-
-        if (existing) {
-            needsHeader = existing.size() == 0;
-            existing.close();
+bool SdLogger::appendTrackRow(const char* path, const Frame& frame) {
+    if (fileIsEmpty(path)) {
+        File header = SD.open(path, FILE_APPEND);
+        if (!header) {
+            return fail("Could not write CSV header");
         }
-    }
-
-    if (!needsHeader) {
-        return true;
-    }
-
-    File file = SD.open(path, FILE_APPEND);
-
-    if (!file) {
-        setError("Could not write CSV header");
-        return false;
-    }
-
-    writeTrackHeader(file);
-    file.close();
-
-    return true;
-}
-
-bool SdLogger::appendTrackFrame(
-    const char* path,
-    const SondeTelemetry& telemetry,
-    bool gpsPositionUsable,
-    const NavigationInfo& navigation,
-    const BatteryState& battery,
-    uint32_t timestampMs
-) {
-    if (!writeHeaderIfNeeded(path)) {
-        return false;
+        header.println(TRACK_HEADER);
+        header.close();
     }
 
     File file = SD.open(path, FILE_APPEND);
-
     if (!file) {
-        setError("Could not append track");
-        return false;
+        return fail("Could not append track");
     }
 
-    char serial[12];
-    normaliseSerial(telemetry.serial, serial, sizeof(serial));
+    const SondeTelemetry& t = frame.sonde.telemetry;
+    const NavigationInfo& nav = frame.navigation;
 
-    file.print(timestampMs);
+    file.print(frame.timestampMs);
     file.print(',');
-    printCsvString(file, serial);
-    file.print(',');
-    file.print(telemetry.frameNumber);
-    file.print(',');
-    file.print(telemetry.rssiDbm);
-    file.print(',');
-    file.print(gpsPositionUsable ? 1 : 0);
-    file.print(',');
-    printDoubleOrBlank(file, telemetry.latitude, 6);
-    file.print(',');
-    printDoubleOrBlank(file, telemetry.longitude, 6);
-    file.print(',');
-    printDoubleOrBlank(file, telemetry.altitudeMetres, 2);
-    file.print(',');
-    printDoubleOrBlank(file, telemetry.horizontalSpeedMps, 2);
-    file.print(',');
-    printDoubleOrBlank(file, telemetry.verticalSpeedMps, 2);
-    file.print(',');
-    printDoubleOrBlank(file, telemetry.headingDegrees, 1);
-    file.print(',');
-    file.print(telemetry.satellites);
-    file.print(',');
-    printDoubleOrBlank(file, telemetry.positionDop, 1);
-    file.print(',');
-    file.print(telemetry.gpsWeek);
-    file.print(',');
-    file.print(telemetry.gpsTowMs);
-    file.print(',');
-    file.print(navigation.localFixValid ? 1 : 0);
-    file.print(',');
-    printDoubleOrBlank(file, navigation.localLatitude, 6);
-    file.print(',');
-    printDoubleOrBlank(file, navigation.localLongitude, 6);
-    file.print(',');
-    printDoubleOrBlank(file, navigation.localAltitudeMetres, 2);
-    file.print(',');
-    file.print(navigation.localSatellites);
-    file.print(',');
-    printDoubleOrBlank(file, navigation.distanceMetres, 1);
-    file.print(',');
-    printDoubleOrBlank(file, navigation.bearingDegrees, 1);
-    file.print(',');
-    printDoubleOrBlank(file, navigation.elevationDegrees, 1);
-    file.print(',');
-    printDoubleOrBlank(file, navigation.straightLineMetres, 1);
-    file.print(',');
-    printDoubleOrBlank(file, navigation.relativeAltitudeMetres, 1);
-    file.print(',');
-    file.print(battery.percent);
-    file.print(',');
-    printDoubleOrBlank(file, battery.voltage, 3);
+    csvText(file, frame.serial);
+    csvValue(file, t.frameNumber);
+    csvValue(file, t.rssiDbm);
+    csvValue(file, frame.sonde.gpsUsable ? 1 : 0);
+    csvNumber(file, t.latitude, 6);
+    csvNumber(file, t.longitude, 6);
+    csvNumber(file, t.altitudeMetres, 2);
+    csvNumber(file, t.horizontalSpeedMps, 2);
+    csvNumber(file, t.verticalSpeedMps, 2);
+    csvNumber(file, t.headingDegrees, 1);
+    csvValue(file, t.satellites);
+    csvNumber(file, t.positionDop, 1);
+    csvValue(file, t.gpsWeek);
+    csvValue(file, t.gpsTowMs);
+    csvValue(file, nav.localFixValid ? 1 : 0);
+    csvNumber(file, nav.localLatitude, 6);
+    csvNumber(file, nav.localLongitude, 6);
+    csvNumber(file, nav.localAltitudeMetres, 2);
+    csvValue(file, nav.localSatellites);
+    csvNumber(file, nav.distanceMetres, 1);
+    csvNumber(file, nav.bearingDegrees, 1);
+    csvNumber(file, nav.elevationDegrees, 1);
+    csvNumber(file, nav.straightLineMetres, 1);
+    csvNumber(file, nav.relativeAltitudeMetres, 1);
+    csvValue(file, frame.battery.percent);
+    csvNumber(file, frame.battery.voltage, 3);
     file.println();
 
     file.close();
     return true;
 }
 
-bool SdLogger::writeSummary(
-    const char* path,
-    const SondeTelemetry& telemetry,
-    bool gpsPositionUsable,
-    const NavigationInfo& navigation,
-    const BatteryState& battery,
-    uint32_t timestampMs
-) {
+bool SdLogger::writeSummary(const char* path, const Frame& frame) {
     SD.remove(path);
-
     File file = SD.open(path, FILE_WRITE);
-
     if (!file) {
-        setError("Could not write summary");
-        return false;
+        return fail("Could not write summary");
     }
 
-    char serial[12];
-    normaliseSerial(telemetry.serial, serial, sizeof(serial));
+    const SondeTelemetry& t = frame.sonde.telemetry;
+    const NavigationInfo& nav = frame.navigation;
 
     file.println("SondeDeck sonde summary");
     file.println();
-
-    file.print("serial=");
-    file.println(serial);
-
-    file.print("first_seen_ms=");
-    file.println(activeSondeFirstSeenMs_);
-
-    file.print("last_seen_ms=");
-    file.println(timestampMs);
-
-    file.print("frames_this_session=");
-    file.println(activeSondeFrames_ + 1);
-
-    file.print("last_frame=");
-    file.println(telemetry.frameNumber);
-
-    file.print("last_rssi_dbm=");
-    file.println(telemetry.rssiDbm);
-
-    file.print("sonde_gps_valid=");
-    file.println(gpsPositionUsable ? 1 : 0);
-
-    file.print("sonde_lat=");
-    file.println(telemetry.latitude, 6);
-
-    file.print("sonde_lon=");
-    file.println(telemetry.longitude, 6);
-
-    file.print("sonde_alt_m=");
-    file.println(telemetry.altitudeMetres, 2);
-
-    file.print("sonde_hspeed_mps=");
-    file.println(telemetry.horizontalSpeedMps, 2);
-
-    file.print("sonde_vspeed_mps=");
-    file.println(telemetry.verticalSpeedMps, 2);
-
-    file.print("sonde_heading_deg=");
-    file.println(telemetry.headingDegrees, 1);
-
-    file.print("sonde_sats=");
-    file.println(telemetry.satellites);
-
-    file.print("local_gps_valid=");
-    file.println(navigation.localFixValid ? 1 : 0);
-
-    file.print("local_lat=");
-    file.println(navigation.localLatitude, 6);
-
-    file.print("local_lon=");
-    file.println(navigation.localLongitude, 6);
-
-    file.print("range_m=");
-    file.println(navigation.distanceMetres, 1);
-
-    file.print("bearing_deg=");
-    file.println(navigation.bearingDegrees, 1);
-
-    file.print("elevation_deg=");
-    file.println(navigation.elevationDegrees, 1);
-
-    file.print("battery_percent=");
-    file.println(battery.percent);
-
-    file.print("battery_voltage=");
-    file.println(battery.voltage, 3);
+    keyValue(file, "serial", frame.serial);
+    keyValue(file, "first_seen_ms", activeSondeFirstSeenMs_);
+    keyValue(file, "last_seen_ms", frame.timestampMs);
+    keyValue(file, "frames_this_session", activeSondeFrames_ + 1);
+    keyValue(file, "last_frame", t.frameNumber);
+    keyValue(file, "last_rssi_dbm", t.rssiDbm);
+    keyValue(file, "sonde_gps_valid", frame.sonde.gpsUsable ? 1 : 0);
+    keyValue(file, "sonde_lat", t.latitude, 6);
+    keyValue(file, "sonde_lon", t.longitude, 6);
+    keyValue(file, "sonde_alt_m", t.altitudeMetres, 2);
+    keyValue(file, "sonde_hspeed_mps", t.horizontalSpeedMps, 2);
+    keyValue(file, "sonde_vspeed_mps", t.verticalSpeedMps, 2);
+    keyValue(file, "sonde_heading_deg", t.headingDegrees, 1);
+    keyValue(file, "sonde_sats", t.satellites);
+    keyValue(file, "local_gps_valid", nav.localFixValid ? 1 : 0);
+    keyValue(file, "local_lat", nav.localLatitude, 6);
+    keyValue(file, "local_lon", nav.localLongitude, 6);
+    keyValue(file, "range_m", nav.distanceMetres, 1);
+    keyValue(file, "bearing_deg", nav.bearingDegrees, 1);
+    keyValue(file, "elevation_deg", nav.elevationDegrees, 1);
+    keyValue(file, "battery_percent", frame.battery.percent);
+    keyValue(file, "battery_voltage", static_cast<double>(frame.battery.voltage), 3);
 
     file.close();
     return true;
 }
 
-bool SdLogger::writeLastSeen(
-    const SondeTelemetry& telemetry,
-    bool gpsPositionUsable,
-    const NavigationInfo& navigation,
-    const BatteryState& battery,
-    uint32_t timestampMs
-) {
+bool SdLogger::writeLastSeen(const Frame& frame) {
     SD.remove(LAST_SEEN_PATH);
-
     File file = SD.open(LAST_SEEN_PATH, FILE_WRITE);
-
     if (!file) {
-        setError("Could not write last seen");
-        return false;
+        return fail("Could not write last seen");
     }
 
-    char serial[12];
-    normaliseSerial(telemetry.serial, serial, sizeof(serial));
+    const SondeTelemetry& t = frame.sonde.telemetry;
+    const NavigationInfo& nav = frame.navigation;
 
     file.println("SondeDeck last seen");
     file.println();
-
-    file.print("timestamp_ms=");
-    file.println(timestampMs);
-
-    file.print("serial=");
-    file.println(serial);
-
-    file.print("frame=");
-    file.println(telemetry.frameNumber);
-
-    file.print("rssi_dbm=");
-    file.println(telemetry.rssiDbm);
-
-    file.print("sonde_gps_valid=");
-    file.println(gpsPositionUsable ? 1 : 0);
-
-    file.print("sonde_lat=");
-    file.println(telemetry.latitude, 6);
-
-    file.print("sonde_lon=");
-    file.println(telemetry.longitude, 6);
-
-    file.print("sonde_alt_m=");
-    file.println(telemetry.altitudeMetres, 2);
-
-    file.print("local_gps_valid=");
-    file.println(navigation.localFixValid ? 1 : 0);
-
-    file.print("local_lat=");
-    file.println(navigation.localLatitude, 6);
-
-    file.print("local_lon=");
-    file.println(navigation.localLongitude, 6);
-
-    file.print("range_m=");
-    file.println(navigation.distanceMetres, 1);
-
-    file.print("bearing_deg=");
-    file.println(navigation.bearingDegrees, 1);
-
-    file.print("elevation_deg=");
-    file.println(navigation.elevationDegrees, 1);
-
-    file.print("battery_percent=");
-    file.println(battery.percent);
+    keyValue(file, "timestamp_ms", frame.timestampMs);
+    keyValue(file, "serial", frame.serial);
+    keyValue(file, "frame", t.frameNumber);
+    keyValue(file, "rssi_dbm", t.rssiDbm);
+    keyValue(file, "sonde_gps_valid", frame.sonde.gpsUsable ? 1 : 0);
+    keyValue(file, "sonde_lat", t.latitude, 6);
+    keyValue(file, "sonde_lon", t.longitude, 6);
+    keyValue(file, "sonde_alt_m", t.altitudeMetres, 2);
+    keyValue(file, "local_gps_valid", nav.localFixValid ? 1 : 0);
+    keyValue(file, "local_lat", nav.localLatitude, 6);
+    keyValue(file, "local_lon", nav.localLongitude, 6);
+    keyValue(file, "range_m", nav.distanceMetres, 1);
+    keyValue(file, "bearing_deg", nav.bearingDegrees, 1);
+    keyValue(file, "elevation_deg", nav.elevationDegrees, 1);
+    keyValue(file, "battery_percent", frame.battery.percent);
 
     file.close();
     return true;
 }
 
-bool SdLogger::noteSondeSeen(
-    const char* serial,
-    const char* trackPath,
-    const char* summaryPath,
-    uint32_t timestampMs
-) {
+void SdLogger::appendIndexEntry(const char* serial, const char* trackPath, const char* summaryPath,
+                                uint32_t timestampMs) {
     File file = SD.open(INDEX_PATH, FILE_APPEND);
-
     if (!file) {
-        setError("Could not append index");
-        return false;
+        fail("Could not append index");
+        return;
     }
 
     file.print(timestampMs);
     file.print(',');
-    printCsvString(file, "seen");
+    csvText(file, "seen");
     file.print(',');
-    printCsvString(file, serial);
+    csvText(file, serial);
     file.print(',');
-    printCsvString(file, trackPath);
+    csvText(file, trackPath);
     file.print(',');
-    printCsvString(file, summaryPath);
+    csvText(file, summaryPath);
     file.println();
-
     file.close();
-    return true;
 }
 
-void SdLogger::normaliseSerial(
-    const char* input,
-    char* output,
-    size_t outputLength
-) {
-    if (outputLength == 0) {
-        return;
-    }
-
-    size_t written = 0;
-
-    if (input != nullptr) {
-        for (const char* p = input; *p != '\0' && written + 1 < outputLength; ++p) {
-            const unsigned char c = static_cast<unsigned char>(*p);
-
-            if (isalnum(c) || c == '-' || c == '_') {
-                output[written++] = static_cast<char>(c);
-            }
-        }
-    }
-
-    if (written == 0) {
-        safeCopy(output, outputLength, "UNKNOWN");
-        return;
-    }
-
-    output[written] = '\0';
-}
-
-void SdLogger::setError(const char* message) {
-    safeCopy(lastError_, sizeof(lastError_), message);
+bool SdLogger::fail(const char* message) {
+    copyText(lastError_, message);
     lastWriteOk_ = false;
-}
-
-void SdLogger::clearError() {
-    lastError_[0] = '\0';
+    return false;
 }
